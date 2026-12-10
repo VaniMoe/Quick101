@@ -384,24 +384,70 @@ def resolve_game_path(is_steam: bool = False, server_choice: Optional[str] = Non
     return get_game_path()
 
 def find_official_patcher(bin_path: Optional[str] = None) -> Optional[str]:
-    """Locate the official Wizard101 patcher/launcher executable (Wizard101.exe)."""
-    if not bin_path:
+    """Locate the official Wizard101 patcher/launcher executable or shortcut."""
+    search_roots: List[str] = []
+
+    if bin_path:
+        norm = os.path.normpath(bin_path)
+        parent_dir = os.path.dirname(norm) if os.path.basename(norm).lower() == "bin" else norm
+        search_roots.append(parent_dir)
+        search_roots.append(norm)
+    else:
         try:
-            bin_path = resolve_game_path()
+            resolved = resolve_game_path()
+            norm = os.path.normpath(resolved)
+            parent_dir = os.path.dirname(norm) if os.path.basename(norm).lower() == "bin" else norm
+            search_roots.append(parent_dir)
+            search_roots.append(norm)
         except FileNotFoundError:
-            return None
+            pass
 
-    norm = os.path.normpath(bin_path)
-    parent_dir = os.path.dirname(norm) if os.path.basename(norm).lower() == "bin" else norm
+    # Add all common KingsIsle / Wizard101 installation roots as fallbacks
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    programdata = os.environ.get("ProgramData", r"C:\ProgramData")
+    for root in [
+        os.path.join(programdata, "KingsIsle Entertainment", "Wizard101"),
+        os.path.join(pf86, "KingsIsle Entertainment", "Wizard101"),
+        os.path.join(pf, "KingsIsle Entertainment", "Wizard101"),
+        os.path.join(pf86, "Wizard101"),
+        os.path.join(pf, "Wizard101"),
+        os.path.join(pf86, "Steam", "steamapps", "common", "Wizard101"),
+    ]:
+        if root not in search_roots:
+            search_roots.append(root)
 
-    candidates = [
-        os.path.join(parent_dir, "Wizard101.exe"),
-        os.path.join(parent_dir, "PatchClient", "BankA", "WizardLauncher.exe"),
-        os.path.join(parent_dir, "PatchClient", "BankB", "WizardLauncher.exe"),
+    # 1. Check direct executables in each root
+    rel_candidates = [
+        "Wizard101.exe",
+        "WizardLauncher.exe",
+        os.path.join("PatchClient", "BankA", "WizardLauncher.exe"),
+        os.path.join("PatchClient", "BankB", "WizardLauncher.exe"),
+        os.path.join("PatchClient", "WizardLauncher.exe"),
     ]
-    for c in candidates:
-        if os.path.isfile(c):
-            return c
+    for root in search_roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for rel in rel_candidates:
+            c = os.path.join(root, rel)
+            if os.path.isfile(c):
+                return c
+
+    # 2. Check Start Menu & Desktop shortcuts ("Play Wizard101.lnk" / "Wizard101.lnk")
+    shortcut_dirs = [
+        os.path.join(programdata, "Microsoft", "Windows", "Start Menu", "Programs", "KingsIsle Entertainment", "Wizard101"),
+        os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs", "KingsIsle Entertainment", "Wizard101"),
+        os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Desktop"),
+        os.path.join(os.path.expanduser("~"), "Desktop"),
+    ]
+    for sdir in shortcut_dirs:
+        if not sdir or not os.path.isdir(sdir):
+            continue
+        for name in ("Play Wizard101.lnk", "Wizard101.lnk"):
+            lnk = os.path.join(sdir, name)
+            if os.path.isfile(lnk):
+                return lnk
+
     return None
 
 def launch_official_patcher(bin_path: Optional[str] = None, is_steam: bool = False) -> Tuple[bool, str]:
@@ -423,12 +469,19 @@ def launch_official_patcher(bin_path: Optional[str] = None, is_steam: bool = Fal
 
     patcher_exe = find_official_patcher(resolved)
     if not patcher_exe:
-        return False, f"Official Wizard101 patcher (Wizard101.exe) not found near: {resolved}"
+        return False, (
+            f"Official Wizard101 patcher (Wizard101.exe) not found near:\n{resolved}\n\n"
+            "If you use Steam, click 'Steam' under WIZARD101 PATH first.\n"
+            "Otherwise, launch the official Wizard101 installer/launcher from your Desktop or Start Menu."
+        )
 
     try:
-        patcher_dir = os.path.dirname(patcher_exe)
         log_event(f"Launching official Wizard101 patcher: {patcher_exe}")
-        subprocess.Popen([patcher_exe], cwd=patcher_dir)
+        if patcher_exe.lower().endswith(".lnk"):
+            os.startfile(patcher_exe)
+        else:
+            patcher_dir = os.path.dirname(patcher_exe)
+            subprocess.Popen([patcher_exe], cwd=patcher_dir)
         return True, f"Started official patcher: {patcher_exe}"
     except Exception as e:
         log_event(f"Failed to launch official patcher: {e}", "ERROR")
@@ -2044,7 +2097,7 @@ class CustomTitleBar(QWidget):
             self.parent_window.toggle_maximize()
 
 # --- AUTO UPDATER VIA GITHUB ---
-APP_VERSION = "2.7.1"
+APP_VERSION = "2.7.2"
 DEFAULT_GITHUB_REPO = "VaniMoe/Quick101"
 
 def apply_update(new_exe_path: str) -> bool:
