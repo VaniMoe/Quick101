@@ -545,16 +545,25 @@ def _monitor_outdated_client(
     server_choice: str,
     on_outdated=None,
     watch_seconds: float = 25.0,
+    min_mtime: float = 0.0,
 ):
-    """Watch newly appended WizardClient.log lines after launch to detect 'Outdated Client'."""
+    """Watch newly written WizardClient.log lines after launch to detect 'Outdated Client'."""
     if not on_outdated or not log_path:
         return
+    import re
+    rev_re = re.compile(r"revision\s+'([^']+)'", re.IGNORECASE)
+    url_rev_re = re.compile(r"UrlPrefix=https?://[^/\s]+/WizPatcher/V_([^/\s]+)/", re.IGNORECASE)
+
+    local_rev = None
+    server_rev = None
     deadline = time.time() + watch_seconds
     offset = start_offset
     while time.time() < deadline:
         time.sleep(0.5)
         try:
             if not os.path.isfile(log_path):
+                continue
+            if min_mtime and os.path.getmtime(log_path) < min_mtime:
                 continue
             size = os.path.getsize(log_path)
             if size < offset:
@@ -576,6 +585,19 @@ def _monitor_outdated_client(
 
             detected_reason = None
             for line in chunk.splitlines():
+                if not local_rev:
+                    m_loc = rev_re.search(line)
+                    if m_loc:
+                        local_rev = m_loc.group(1).strip()
+                if not server_rev:
+                    m_srv = url_rev_re.search(line)
+                    if m_srv:
+                        server_rev = m_srv.group(1).strip()
+
+                if local_rev and server_rev and local_rev != server_rev:
+                    detected_reason = f"Client revision '{local_rev}' != Server revision '{server_rev}'"
+                    break
+
                 low = line.lower()
                 if "login response: error=" in low:
                     err_part = low.split("login response: error=", 1)[1].strip().split()[0].strip(",;")
@@ -626,12 +648,9 @@ def launch_with_credentials(
             log_event(f"Error: No Wizard101 executable found in {path}", "ERROR")
             return False
 
-        # Record WizardClient.log offset before launching so we can detect 'Outdated Client'
+        # Record launch timestamp so we read the fresh WizardClient.log from byte 0
         wiz_log_path = os.path.join(path, "WizardClient.log")
-        try:
-            log_start_offset = os.path.getsize(wiz_log_path) if os.path.isfile(wiz_log_path) else 0
-        except OSError:
-            log_start_offset = 0
+        launch_ts = time.time() - 1.0
 
         # Build command arguments (CRITICAL: ONLY add -ST if account is actually Steam mode!)
         cmd_args = [exe_path]
@@ -702,7 +721,8 @@ def launch_with_credentials(
         if on_outdated:
             threading.Thread(
                 target=_monitor_outdated_client,
-                args=(wiz_log_path, log_start_offset, nick, path, is_steam, server_choice, on_outdated),
+                args=(wiz_log_path, 0, nick, path, is_steam, server_choice, on_outdated),
+                kwargs={"min_mtime": launch_ts},
                 daemon=True,
             ).start()
         return True
@@ -2024,7 +2044,7 @@ class CustomTitleBar(QWidget):
             self.parent_window.toggle_maximize()
 
 # --- AUTO UPDATER VIA GITHUB ---
-APP_VERSION = "2.7"
+APP_VERSION = "2.7.1"
 DEFAULT_GITHUB_REPO = "VaniMoe/Quick101"
 
 def apply_update(new_exe_path: str) -> bool:
