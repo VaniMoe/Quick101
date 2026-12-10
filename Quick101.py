@@ -321,43 +321,92 @@ def _find_client_exe(directory: str) -> Optional[str]:
             return candidate
     return None
 
-def get_game_path() -> str:
-    """Find Wizard101 installation path (respecting custom path, else preferring newest client)."""
-    # First check if user has set a custom path
-    custom_path = _cfg.get('wiz_path', '')
-    if _find_client_exe(custom_path):
-        return custom_path
+def _resolve_shortcut_target(lnk_path: str) -> Optional[str]:
+    """Resolve a Windows .lnk shortcut target path via PowerShell WScript.Shell."""
+    if not lnk_path or not lnk_path.lower().endswith(".lnk") or not os.path.isfile(lnk_path):
+        return None
+    try:
+        escaped = lnk_path.replace("'", "''")
+        res = subprocess.run(
+            [
+                "powershell", "-NoProfile", "-Command",
+                f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{escaped}'); Write-Output $s.TargetPath",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=0x08000000,
+        )
+        target = (res.stdout or "").strip()
+        if target and os.path.exists(target):
+            return target
+    except Exception:
+        pass
+    return None
 
-    # Auto-detect common installation paths
+def _get_all_client_installs(include_custom: bool = True) -> List[Tuple[float, str]]:
+    """Return all valid Wizard101 Bin directories sorted by newest WizardGraphicalClient.exe first."""
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
-    candidates = [
+    programdata = os.environ.get("ProgramData", r"C:\ProgramData")
+
+    raw_candidates = [
+        os.path.join(programdata, "KingsIsle Entertainment", "Wizard101", "Bin"),
+        os.path.join(pf86, "KingsIsle Entertainment", "Wizard101", "Bin"),
+        os.path.join(pf, "KingsIsle Entertainment", "Wizard101", "Bin"),
         os.path.join(pf86, "Wizard101", "Bin"),
         os.path.join(pf, "Wizard101", "Bin"),
-        os.path.join(r"C:\ProgramData", "KingsIsle Entertainment", "Wizard101", "Bin"),
         os.path.join(pf86, "Steam", "steamapps", "common", "Wizard101", "Bin"),
     ]
+    if include_custom:
+        custom = _cfg.get('wiz_path', '')
+        if custom:
+            raw_candidates.insert(0, custom)
 
-    # Collect all valid installations and pick the one with the newest WizardGraphicalClient.exe
-    # so a stale/unpatched leftover install is never chosen over an up-to-date one.
+    # Also check Desktop / Start Menu shortcuts to catch custom-drive installs (e.g. D:\Wizard101)
+    for sdir in (
+        os.path.join(programdata, "Microsoft", "Windows", "Start Menu", "Programs", "KingsIsle Entertainment", "Wizard101"),
+        os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Desktop"),
+        os.path.join(os.path.expanduser("~"), "Desktop"),
+    ):
+        for name in ("Play Wizard101.lnk", "Wizard101.lnk"):
+            lnk = os.path.join(sdir, name)
+            if os.path.isfile(lnk):
+                tgt = _resolve_shortcut_target(lnk)
+                if tgt:
+                    tgt_dir = os.path.dirname(tgt)
+                    raw_candidates.append(os.path.join(tgt_dir, "Bin"))
+
+    seen = set()
     found: List[Tuple[float, str]] = []
-    for d in candidates:
-        exe = _find_client_exe(d)
+    for d in raw_candidates:
+        if not d:
+            continue
+        norm = os.path.normpath(d)
+        key = norm.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        exe = _find_client_exe(norm)
         if exe:
             try:
                 mtime = os.path.getmtime(exe)
             except OSError:
                 mtime = 0.0
-            found.append((mtime, d))
+            found.append((mtime, norm))
 
-    if found:
-        found.sort(key=lambda item: item[0], reverse=True)
-        return found[0][1]
+    found.sort(key=lambda item: item[0], reverse=True)
+    return found
 
+def get_game_path() -> str:
+    """Find Wizard101 installation path (preferring the newest WizardGraphicalClient.exe)."""
+    installs = _get_all_client_installs(include_custom=True)
+    if installs:
+        return installs[0][1]
     raise FileNotFoundError("Wizard101 not found.")
 
 def resolve_game_path(is_steam: bool = False, server_choice: Optional[str] = None) -> str:
-    """Resolve the best Wizard101 Bin directory for the selected server and account mode."""
+    """Resolve the best Wizard101 Bin directory, auto-switching away from stale/outdated installs."""
     server_choice = server_choice or _cfg.get('server', 'US')
     custom_path = _cfg.get('wiz_path', '')
 
@@ -375,13 +424,39 @@ def resolve_game_path(is_steam: bool = False, server_choice: Optional[str] = Non
         if _find_client_exe(STEAM_PATH):
             return STEAM_PATH
 
-    # 3. Respect user-configured path first (so selecting Steam/Custom in UI is never silently
-    #    overridden by an outdated Standalone installation in ProgramData)
-    if _find_client_exe(custom_path):
+    # 3. Compare user-configured path against all other installations on this PC.
+    #    If another installation has a newer WizardGraphicalClient.exe (e.g. freshly patched
+    #    while an old leftover install sits in ProgramData), automatically switch to the newer one!
+    installs = _get_all_client_installs(include_custom=True)
+    if custom_path and _find_client_exe(custom_path):
+        custom_exe = _find_client_exe(custom_path)
+        try:
+            custom_mtime = os.path.getmtime(custom_exe) if custom_exe else 0.0
+        except OSError:
+            custom_mtime = 0.0
+
+        if installs:
+            newest_mtime, newest_dir = installs[0]
+            if (
+                os.path.normpath(newest_dir).lower() != os.path.normpath(custom_path).lower()
+                and newest_mtime > custom_mtime + 60.0
+            ):
+                new_path = newest_dir.replace("\\", "/")
+                if not new_path.endswith("/"):
+                    new_path += "/"
+                log_event(
+                    f"Auto-switched from older Wizard101 client ({custom_path}) to newer patched client ({new_path})",
+                    "INFO",
+                )
+                _cfg['wiz_path'] = new_path
+                save_config(_cfg)
+                return newest_dir
         return custom_path
 
     # 4. Fallback to auto-detection (picks the newest WizardGraphicalClient.exe)
-    return get_game_path()
+    if installs:
+        return installs[0][1]
+    raise FileNotFoundError("Wizard101 not found.")
 
 def find_official_patcher(bin_path: Optional[str] = None) -> Optional[str]:
     """Locate the official Wizard101 patcher/launcher executable or shortcut."""
@@ -477,6 +552,26 @@ def launch_official_patcher(bin_path: Optional[str] = None, is_steam: bool = Fal
 
     try:
         log_event(f"Launching official Wizard101 patcher: {patcher_exe}")
+        # Sync _cfg['wiz_path'] to the Bin folder of the patcher we're actually launching
+        # so subsequent Quick101 launches use the patched installation instead of a stale one!
+        resolved_patcher = _resolve_shortcut_target(patcher_exe) if patcher_exe.lower().endswith(".lnk") else patcher_exe
+        if resolved_patcher:
+            pdir = os.path.dirname(resolved_patcher)
+            # If patcher is inside PatchClient\BankA, climb up to the install root
+            if os.path.basename(pdir).lower() in ("banka", "bankb"):
+                pdir = os.path.dirname(os.path.dirname(pdir))
+            elif os.path.basename(pdir).lower() == "patchclient":
+                pdir = os.path.dirname(pdir)
+            candidate_bin = os.path.join(pdir, "Bin")
+            if os.path.isdir(candidate_bin) and _find_client_exe(candidate_bin):
+                norm_bin = candidate_bin.replace("\\", "/")
+                if not norm_bin.endswith("/"):
+                    norm_bin += "/"
+                if os.path.normpath(_cfg.get('wiz_path', '')).lower() != os.path.normpath(norm_bin).lower():
+                    log_event(f"Updated wiz_path to match patched installation: {norm_bin}")
+                    _cfg['wiz_path'] = norm_bin
+                    save_config(_cfg)
+
         if patcher_exe.lower().endswith(".lnk"):
             os.startfile(patcher_exe)
         else:
@@ -2097,7 +2192,7 @@ class CustomTitleBar(QWidget):
             self.parent_window.toggle_maximize()
 
 # --- AUTO UPDATER VIA GITHUB ---
-APP_VERSION = "2.7.2"
+APP_VERSION = "2.7.3"
 DEFAULT_GITHUB_REPO = "VaniMoe/Quick101"
 
 def apply_update(new_exe_path: str) -> bool:
@@ -6203,6 +6298,7 @@ class Quick101Launcher(QMainWindow):
     def run_game_patcher(self):
         """Launch the official Wizard101 patcher / Steam updater to update the game client"""
         ok, msg = launch_official_patcher()
+        self.update_wizard_path_display()
         self.update_status(msg)
         if not ok:
             QMessageBox.warning(self, "Patcher Not Found", msg)
