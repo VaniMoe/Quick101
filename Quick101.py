@@ -88,6 +88,17 @@ for _search_loc in [
 CONFIG_FILE = os.path.join(APPDATA_DIR, 'launcher_config.json')
 ACCOUNT_FILE = os.path.join(APPDATA_DIR, 'accounts.yml')
 BACKGROUNDS_DIR = os.path.join(APPDATA_DIR, 'backgrounds')
+STATS_FILE = os.path.join(APPDATA_DIR, 'playtime_stats.json')
+
+try:
+    from kuro_stats import PlaytimeTracker, KuroActivityView, KURO_PALETTES, format_duration
+    PLAYTIME_TRACKER = PlaytimeTracker(STATS_FILE)
+except Exception as _ks_err:
+    print(f"kuro_stats import error: {_ks_err}")
+    PLAYTIME_TRACKER = None
+    KuroActivityView = None
+    KURO_PALETTES = {}
+    def format_duration(m): return f"{int(m)}m"
 
 # Ensure directories exist
 os.makedirs(BACKGROUNDS_DIR, exist_ok=True)
@@ -159,7 +170,8 @@ def load_config() -> Dict:
         'compact_mode': False,
         'compact_selected_account': None,
         'full_window_size': [1100, 800],
-        'discord_rpc_enabled': True
+        'discord_rpc_enabled': True,
+        'kuro_palette': 'sage'
     }
     
     if os.path.isfile(CONFIG_FILE):
@@ -564,12 +576,17 @@ def kill_account_instance(nick: str) -> bool:
         except Exception:
             pass
 
+    if PLAYTIME_TRACKER:
+        PLAYTIME_TRACKER.end_session(nick)
+
     return killed
 
 
 def kill_all_wizard_instances():
     """Kill all WizardGraphicalClient.exe and Wizard101.exe processes"""
     ACTIVE_INSTANCES.clear()
+    if PLAYTIME_TRACKER:
+        PLAYTIME_TRACKER.flush_all()
     try:
         subprocess.run(
             ["taskkill", "/F", "/IM", "WizardGraphicalClient.exe", "/IM", "Wizard101.exe"],
@@ -728,6 +745,8 @@ def launch_with_credentials(
             creationflags=0x08000000
         )
         ACTIVE_INSTANCES[nick] = proc
+        if PLAYTIME_TRACKER:
+            PLAYTIME_TRACKER.start_session(nick, category=_cfg.get('last_category') or 'General', server=server_choice, is_steam=is_steam)
         log_event(f"Started Wizard101 process with PID {proc.pid}")
         
         hwnd = None
@@ -2097,7 +2116,7 @@ class CustomTitleBar(QWidget):
             self.parent_window.toggle_maximize()
 
 # --- AUTO UPDATER VIA GITHUB ---
-APP_VERSION = "2.7.2"
+APP_VERSION = "2.8.0-beta.1"
 DEFAULT_GITHUB_REPO = "VaniMoe/Quick101"
 
 def apply_update(new_exe_path: str) -> bool:
@@ -4640,6 +4659,12 @@ class Quick101Launcher(QMainWindow):
         self.updater = GitHubUpdater(self)
         self.updater.update_available.connect(self.show_update_dialog)
         QTimer.singleShot(2500, lambda: self.updater.check_updates_async(notify_if_no_update=False))
+
+        # Playtime & Stats live sync timer (every 30s)
+        self.stats_timer = QTimer(self)
+        self.stats_timer.timeout.connect(self.tick_playtime_stats)
+        self.stats_timer.start(30000)
+        QTimer.singleShot(500, self.refresh_kuro_stats_ui)
         
         # Activate Compact Mode immediately if enabled in settings (persists across restart)
         if _cfg.get('compact_mode', False):
@@ -5102,71 +5127,405 @@ class Quick101Launcher(QMainWindow):
         self.resize(full_size[0], full_size[1])
         
     def create_header(self, parent_layout):
-        """Create sleek custom Navbar for Quick101 with wizard hat brand logo and nav items"""
+        """Create Kuro-inspired floating pill Navbar for Quick101 Beta"""
         navbar_widget = QWidget()
         navbar_widget.setFixedHeight(64)
         navbar_widget.setObjectName("Quick101Navbar")
         navbar_widget.setStyleSheet("""
             QWidget#Quick101Navbar {
-                background-color: #0A0A0A;
-                border-bottom: 1px solid #1E1E1E;
+                background-color: #09090B;
+                border-bottom: 1px solid #1B1B22;
             }
         """)
         navbar_layout = QHBoxLayout(navbar_widget)
         navbar_layout.setContentsMargins(20, 0, 20, 0)
         navbar_layout.setSpacing(14)
-        
-        # Left brand group: Wizard Hat Icon + QUICK101 Title
+
+        # Left brand group: Logo + QUICK101 + BETA pill
         brand_group = QHBoxLayout()
         brand_group.setSpacing(10)
-        
+
         logo_label = QLabel()
-        logo_label.setFixedSize(36, 36)
+        logo_label.setFixedSize(32, 32)
         logo_label.setScaledContents(True)
         icon_path = get_app_icon_path(prefer_ico=False)
         if icon_path and os.path.exists(icon_path):
-            logo_pix = QPixmap(icon_path).scaled(36, 36, Qt.AspectRatioMode.KeepAspectRatio if PyQt_Version == 6 else Qt.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation if PyQt_Version == 6 else Qt.SmoothTransformation)
+            logo_pix = QPixmap(icon_path).scaled(
+                32, 32,
+                Qt.AspectRatioMode.KeepAspectRatio if PyQt_Version == 6 else Qt.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation if PyQt_Version == 6 else Qt.SmoothTransformation
+            )
             logo_label.setPixmap(logo_pix)
         brand_group.addWidget(logo_label)
-        
+
         title_label = QLabel("QUICK101")
-        title_label.setStyleSheet("font-size: 16px; font-weight: bold; color: #FFFFFF; letter-spacing: 2px;")
+        title_label.setStyleSheet("font-size: 15px; font-weight: 800; color: #FFFFFF; letter-spacing: 2px;")
         brand_group.addWidget(title_label)
-        
+
+        beta_pill = QLabel("BETA")
+        beta_pill.setStyleSheet(
+            "background-color: rgba(143, 209, 173, 0.14); color: #8FD1AD; "
+            "border: 1px solid rgba(143, 209, 173, 0.32); border-radius: 9px; "
+            "padding: 2px 8px; font-size: 9px; font-weight: 800; letter-spacing: 1px;"
+        )
+        brand_group.addWidget(beta_pill)
+
         navbar_layout.addLayout(brand_group)
         navbar_layout.addStretch()
-        
-        # Right Navbar Navigation & Actions
+
+        # Center Kuro Floating Pill Tabs: Accounts | Activity & Stats | Tools
+        pill_bar = QFrame()
+        pill_bar.setObjectName("KuroPillBar")
+        pill_bar.setStyleSheet("""
+            QFrame#KuroPillBar {
+                background-color: #131318;
+                border: 1px solid #22222B;
+                border-radius: 18px;
+            }
+        """)
+        pill_layout = QHBoxLayout(pill_bar)
+        pill_layout.setContentsMargins(4, 4, 4, 4)
+        pill_layout.setSpacing(4)
+
+        self.nav_pill_btns = []
+        for idx, label in enumerate(["Accounts", "Activity & Stats", "Tools"]):
+            b = QPushButton(label)
+            b.setCursor(Qt.CursorShape.PointingHandCursor if PyQt_Version == 6 else Qt.PointingHandCursor)
+            b.setFixedHeight(28)
+            b.clicked.connect(lambda _=False, i=idx: self.switch_nav_page(i))
+            pill_layout.addWidget(b)
+            self.nav_pill_btns.append(b)
+
+        navbar_layout.addWidget(pill_bar)
+        navbar_layout.addStretch()
+
+        # Right Quick Actions
         nav_layout = QHBoxLayout()
         nav_layout.setSpacing(8)
-        
-        compact_btn = ModernButton("Compact Mode", "secondary", icon_name="compact")
+
+        self.nav_playtime_pill = QLabel("● 0m today")
+        self.nav_playtime_pill.setStyleSheet(
+            "background-color: #131318; color: #8FD1AD; border: 1px solid #22222B; "
+            "border-radius: 14px; padding: 5px 12px; font-size: 11px; font-weight: 600;"
+        )
+        nav_layout.addWidget(self.nav_playtime_pill)
+
+        compact_btn = ModernButton("Compact", "secondary", icon_name="compact")
         compact_btn.clicked.connect(self.switch_to_compact_mode)
         nav_layout.addWidget(compact_btn)
-        
+
         settings_btn = ModernButton("Settings", "secondary", icon_name="settings")
         settings_btn.clicked.connect(self.open_settings_dialog)
         nav_layout.addWidget(settings_btn)
-        
+
         navbar_layout.addLayout(nav_layout)
         parent_layout.addWidget(navbar_widget)
-    
+
     def create_main_content(self, parent_layout):
-        """Create the main content area"""
+        """Create Kuro-inspired layout: Floating Left Icon Dock + Stacked Views (Accounts, Stats, Tools)"""
+        shell = QWidget()
+        shell_layout = QHBoxLayout(shell)
+        shell_layout.setContentsMargins(14, 14, 16, 14)
+        shell_layout.setSpacing(14)
+
+        # --- Kuro Floating Left Icon Dock ---
+        dock_wrap = QVBoxLayout()
+        dock_wrap.setContentsMargins(0, 12, 0, 12)
+        dock_wrap.addStretch()
+
+        dock = QFrame()
+        dock.setObjectName("KuroLeftDock")
+        dock.setFixedWidth(54)
+        dock.setStyleSheet("""
+            QFrame#KuroLeftDock {
+                background-color: #0F0F13;
+                border: 1px solid #22222A;
+                border-radius: 27px;
+            }
+        """)
+        dock_layout = QVBoxLayout(dock)
+        dock_layout.setContentsMargins(7, 10, 7, 10)
+        dock_layout.setSpacing(8)
+
+        self.dock_btns = []
+        dock_specs = [
+            ("◈", "Accounts & Launch", lambda: self.switch_nav_page(0)),
+            ("◔", "Activity & Stats", lambda: self.switch_nav_page(1)),
+            ("✦", "Wizard101 Tools", lambda: self.switch_nav_page(2)),
+            ("⚙", "Settings", self.open_settings_dialog),
+            ("↻", "Update / Patch Wizard101", self.run_game_patcher),
+        ]
+        for glyph, tip, handler in dock_specs:
+            db = QPushButton(glyph)
+            db.setFixedSize(38, 38)
+            db.setToolTip(tip)
+            db.setCursor(Qt.CursorShape.PointingHandCursor if PyQt_Version == 6 else Qt.PointingHandCursor)
+            db.clicked.connect(handler)
+            dock_layout.addWidget(db)
+            self.dock_btns.append(db)
+
+        dock_wrap.addWidget(dock)
+        dock_wrap.addStretch()
+        shell_layout.addLayout(dock_wrap)
+
+        # --- Main Navigation Stack ---
+        self.nav_stack = QStackedWidget()
+
+        # Page 0: Accounts + Kuro Hero Strip
+        accounts_page = QWidget()
+        acc_page_v = QVBoxLayout(accounts_page)
+        acc_page_v.setContentsMargins(0, 0, 0, 0)
+        acc_page_v.setSpacing(12)
+
+        # Kuro Hero Banner Card
+        hero_card = QFrame()
+        hero_card.setObjectName("KuroHeroCard")
+        hero_card.setStyleSheet("""
+            QFrame#KuroHeroCard {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #141419, stop:0.65 #101216, stop:1 #111A16);
+                border: 1px solid #23232C;
+                border-radius: 18px;
+            }
+        """)
+        hero_h = QHBoxLayout(hero_card)
+        hero_h.setContentsMargins(22, 16, 22, 16)
+        hero_h.setSpacing(16)
+
+        hero_left = QVBoxLayout()
+        hero_left.setSpacing(4)
+        hero_title = QLabel("WIZARD101")
+        hero_title.setStyleSheet("font-size: 22px; font-weight: 800; color: #FFFFFF; letter-spacing: 3px; background: transparent; border: none;")
+        self.hero_meta_lbl = QLabel("0m total  ·  0m today  ·  US Server")
+        self.hero_meta_lbl.setStyleSheet("font-size: 11px; color: #9C9CA8; background: transparent; border: none;")
+        hero_left.addWidget(hero_title)
+        hero_left.addWidget(self.hero_meta_lbl)
+        hero_h.addLayout(hero_left)
+        hero_h.addStretch()
+
+        hero_launch_btn = QPushButton("▶  LAUNCH")
+        hero_launch_btn.setCursor(Qt.CursorShape.PointingHandCursor if PyQt_Version == 6 else Qt.PointingHandCursor)
+        hero_launch_btn.setFixedHeight(36)
+        hero_launch_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #FFFFFF;
+                color: #09090B;
+                border: none;
+                border-radius: 18px;
+                padding: 0px 20px;
+                font-size: 11px;
+                font-weight: 800;
+                letter-spacing: 1px;
+            }
+            QPushButton:hover { background-color: #E4E4E8; }
+        """)
+        hero_launch_btn.clicked.connect(self.launch_selected_accounts)
+        hero_h.addWidget(hero_launch_btn)
+
+        hero_stats_btn = QPushButton("◔  ACTIVITY")
+        hero_stats_btn.setCursor(Qt.CursorShape.PointingHandCursor if PyQt_Version == 6 else Qt.PointingHandCursor)
+        hero_stats_btn.setFixedHeight(36)
+        hero_stats_btn.setStyleSheet("""
+            QPushButton {
+                background-color: rgba(143, 209, 173, 0.14);
+                color: #8FD1AD;
+                border: 1px solid rgba(143, 209, 173, 0.30);
+                border-radius: 18px;
+                padding: 0px 16px;
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 0.8px;
+            }
+            QPushButton:hover { background-color: rgba(143, 209, 173, 0.24); }
+        """)
+        hero_stats_btn.clicked.connect(lambda: self.switch_nav_page(1))
+        hero_h.addWidget(hero_stats_btn)
+
+        hero_patch_btn = QPushButton("↻  PATCH")
+        hero_patch_btn.setCursor(Qt.CursorShape.PointingHandCursor if PyQt_Version == 6 else Qt.PointingHandCursor)
+        hero_patch_btn.setFixedHeight(36)
+        hero_patch_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #1A1A21;
+                color: #D4D4DC;
+                border: 1px solid #2A2A34;
+                border-radius: 18px;
+                padding: 0px 16px;
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 0.8px;
+            }
+            QPushButton:hover { background-color: #24242E; color: #FFFFFF; }
+        """)
+        hero_patch_btn.clicked.connect(self.run_game_patcher)
+        hero_h.addWidget(hero_patch_btn)
+
+        acc_page_v.addWidget(hero_card)
+
+        # Accounts + Right Controls row
         content_widget = QWidget()
         content_layout = QHBoxLayout(content_widget)
-        content_layout.setContentsMargins(20, 16, 20, 20)
-        content_layout.setSpacing(16)
-        
-        # Left panel - Categories and Accounts
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(14)
+
         left_panel = self.create_left_panel()
         content_layout.addWidget(left_panel, 2)
-        
-        # Right panel - Controls
+
         right_panel = self.create_right_panel()
         content_layout.addWidget(right_panel, 1)
-        
-        parent_layout.addWidget(content_widget)
+
+        acc_page_v.addWidget(content_widget, 1)
+        self.nav_stack.addWidget(accounts_page)
+
+        # Page 1: Kuro Activity & Stats Dashboard
+        if KuroActivityView and PLAYTIME_TRACKER:
+            self.activity_view = KuroActivityView(
+                PLAYTIME_TRACKER,
+                initial_palette=_cfg.get('kuro_palette', 'sage'),
+                parent=self,
+            )
+            self.activity_view.palette_changed.connect(self._on_kuro_palette_changed)
+            self.nav_stack.addWidget(self.activity_view)
+        else:
+            self.activity_view = None
+            placeholder = QLabel("Stats module unavailable.")
+            self.nav_stack.addWidget(placeholder)
+
+        # Page 2: Kuro Tools Grid
+        tools_page = self._create_kuro_tools_page()
+        self.nav_stack.addWidget(tools_page)
+
+        shell_layout.addWidget(self.nav_stack, 1)
+        parent_layout.addWidget(shell, 1)
+
+        self.switch_nav_page(0)
+
+    def _create_kuro_tools_page(self) -> QWidget:
+        """Create a dedicated Kuro-style Tools overview page."""
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(18, 12, 18, 18)
+        v.setSpacing(14)
+
+        hdr = QLabel("Wizard101 Tools")
+        hdr.setStyleSheet("font-size: 20px; font-weight: 700; color: #FAFAFA;")
+        sub = QLabel("Calculators and utilities built into Quick101")
+        sub.setStyleSheet("font-size: 11px; color: #7C7C86;")
+        v.addWidget(hdr)
+        v.addWidget(sub)
+
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(14)
+        tool_defs = [
+            ("Pet Calculator", "Compute exact pet talent values & stat ceilings from Strength, Intellect, Agility, Will & Power.", self.open_pet_calculator),
+            ("Pet WoW Returner", "Browse 1,410+ Wizard101 pets, WoW factors, hatch odds calculator & pet tome.", self.open_pet_wow_returner),
+            ("Damage Calculator", "Simulate spell damage, blades, traps, pierce & critical multipliers.", self.open_damage_calculator),
+        ]
+        for title, desc, cb in tool_defs:
+            card = QFrame()
+            card.setStyleSheet("""
+                QFrame {
+                    background-color: #111114;
+                    border: 1px solid #222228;
+                    border-radius: 18px;
+                }
+            """)
+            cv = QVBoxLayout(card)
+            cv.setContentsMargins(20, 18, 20, 18)
+            cv.setSpacing(10)
+            tl = QLabel(title)
+            tl.setStyleSheet("font-size: 15px; font-weight: 700; color: #FFFFFF; background: transparent; border: none;")
+            dl = QLabel(desc)
+            dl.setWordWrap(True)
+            dl.setStyleSheet("font-size: 12px; color: #8C8C96; background: transparent; border: none;")
+            cv.addWidget(tl)
+            cv.addWidget(dl)
+            cv.addStretch()
+            open_btn = QPushButton("Open Tool")
+            open_btn.setCursor(Qt.CursorShape.PointingHandCursor if PyQt_Version == 6 else Qt.PointingHandCursor)
+            open_btn.setFixedHeight(34)
+            open_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #FFFFFF;
+                    color: #09090B;
+                    border: none;
+                    border-radius: 17px;
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+                QPushButton:hover { background-color: #E2E2E6; }
+            """)
+            open_btn.clicked.connect(cb)
+            cv.addWidget(open_btn)
+            cards_row.addWidget(card, 1)
+
+        v.addLayout(cards_row)
+        v.addStretch()
+        return page
+
+    def switch_nav_page(self, index: int):
+        """Switch between Accounts (0), Activity & Stats (1), and Tools (2)."""
+        if hasattr(self, 'nav_stack'):
+            self.nav_stack.setCurrentIndex(index)
+        for i, btn in enumerate(getattr(self, 'nav_pill_btns', [])):
+            if i == index:
+                btn.setStyleSheet(
+                    "QPushButton { background-color: #FFFFFF; color: #09090B; border: none; "
+                    "border-radius: 14px; padding: 0px 16px; font-size: 11px; font-weight: 700; }"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background-color: transparent; color: #8C8C96; border: none; "
+                    "border-radius: 14px; padding: 0px 16px; font-size: 11px; font-weight: 600; }"
+                    "QPushButton:hover { color: #FFFFFF; background-color: #1D1D25; }"
+                )
+        for i, db in enumerate(getattr(self, 'dock_btns', [])):
+            if i == index and i < 3:
+                db.setStyleSheet(
+                    "QPushButton { background-color: #FFFFFF; color: #09090B; border: none; "
+                    "border-radius: 19px; font-size: 16px; font-weight: 700; }"
+                )
+            else:
+                db.setStyleSheet(
+                    "QPushButton { background-color: transparent; color: #8A8A95; border: none; "
+                    "border-radius: 19px; font-size: 16px; }"
+                    "QPushButton:hover { background-color: #1C1C24; color: #FFFFFF; }"
+                )
+        if index == 1:
+            self.refresh_kuro_stats_ui()
+
+    def _on_kuro_palette_changed(self, key: str):
+        _cfg['kuro_palette'] = key
+        save_config(_cfg)
+        self.refresh_kuro_stats_ui()
+
+    def tick_playtime_stats(self):
+        """Periodic 30s sync of running Wizard101 instances into PlaytimeTracker."""
+        if PLAYTIME_TRACKER:
+            PLAYTIME_TRACKER.sync_active_instances(ACTIVE_INSTANCES)
+        self.refresh_kuro_stats_ui()
+
+    def refresh_kuro_stats_ui(self):
+        """Refresh hero stats summary pill and Activity & Stats dashboard."""
+        if not PLAYTIME_TRACKER:
+            return
+        kpis = PLAYTIME_TRACKER.get_kpis()
+        srv = _cfg.get('server', 'US')
+        active_cnt = kpis.get('active_count', 0)
+        active_txt = f"  ·  {active_cnt} running" if active_cnt > 0 else ""
+        if hasattr(self, 'hero_meta_lbl'):
+            self.hero_meta_lbl.setText(
+                f"{format_duration(kpis['total_mins'])} total  ·  {format_duration(kpis['today_mins'])} today  ·  {srv} Server{active_txt}"
+            )
+        if hasattr(self, 'nav_playtime_pill'):
+            pal = KURO_PALETTES.get(_cfg.get('kuro_palette', 'sage'), {})
+            accent = pal.get('primary', '#8FD1AD')
+            self.nav_playtime_pill.setText(f"● {format_duration(kpis['today_mins'])} today")
+            self.nav_playtime_pill.setStyleSheet(
+                f"background-color: #131318; color: {accent}; border: 1px solid #22222B; "
+                "border-radius: 14px; padding: 5px 12px; font-size: 11px; font-weight: 600;"
+            )
+        if getattr(self, 'activity_view', None) is not None:
+            self.activity_view.refresh()
     
     def create_left_panel(self):
         """Create the left panel with categories and accounts in sleek monochrome"""
@@ -5402,36 +5761,36 @@ class Quick101Launcher(QMainWindow):
         
         self.setStyleSheet(f"""
             QMainWindow {{
-                background-color: {bg_primary};
+                background-color: #09090B;
                 color: {text_col};
             }}
             QGroupBox {{
-                font-weight: bold;
-                font-size: 11px;
-                letter-spacing: 0.5px;
-                border: 1px solid {border_col};
-                border-radius: 8px;
+                font-weight: 700;
+                font-size: 10px;
+                letter-spacing: 1px;
+                border: 1px solid #222228;
+                border-radius: 16px;
                 margin-top: 14px;
                 padding-top: 14px;
-                background-color: {card_bg};
-                color: #FFFFFF;
+                background-color: #111114;
+                color: #9C9CA8;
             }}
             QGroupBox::title {{
                 subcontrol-origin: margin;
                 subcontrol-position: top left;
-                left: 14px;
-                padding: 1px 8px;
-                color: #FFFFFF;
-                background-color: {card_bg};
-                border-radius: 3px;
+                left: 16px;
+                padding: 2px 10px;
+                color: #D4D4DC;
+                background-color: #111114;
+                border-radius: 6px;
             }}
             QLabel {{
                 color: {text_col};
             }}
             QStatusBar {{
-                background-color: #0A0A0A;
+                background-color: #09090B;
                 color: {text_muted};
-                border-top: 1px solid #1E1E1E;
+                border-top: 1px solid #1B1B22;
                 font-size: 10px;
                 padding: 2px 8px;
             }}
@@ -6419,6 +6778,12 @@ class Quick101Launcher(QMainWindow):
             _cfg['compact_mode'] = True
         _cfg['window_position'] = [self.x(), self.y()]
         save_config(_cfg)
+
+        if PLAYTIME_TRACKER:
+            try:
+                PLAYTIME_TRACKER.flush_all()
+            except Exception:
+                pass
 
         if hasattr(self, 'discord_rpc') and self.discord_rpc:
             try:

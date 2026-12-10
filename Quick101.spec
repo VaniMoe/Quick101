@@ -8,7 +8,8 @@ a = Analysis(
         ('Quick101.ico', '.'),
         ('Quick101.png', '.'),
         ('pets_data.json', '.'),
-        ('pet_data.py', '.')
+        ('pet_data.py', '.'),
+        ('kuro_stats.py', '.')
     ],
     hiddenimports=['PyQt6.QtSvg'],
     hookspath=[],
