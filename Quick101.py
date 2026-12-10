@@ -307,17 +307,27 @@ def send_chars(hwnd: int, text: str):
     for ch in text:
         user32.SendMessageW(hwnd, WM_CHAR, ord(ch), 0)
 
+STANDALONE_PATH = r"C:/ProgramData/KingsIsle Entertainment/Wizard101/Bin/"
+STEAM_PATH = r"C:/Program Files (x86)/Steam/steamapps/common/Wizard101/Bin/"
+TEST_REALM_PATH = r"C:/ProgramData/KingsIsle Entertainment/Wizard101 Test/Bin/"
+
+def _find_client_exe(directory: str) -> Optional[str]:
+    """Find WizardGraphicalClient.exe (preferred) or Wizard101.exe inside a directory."""
+    if not directory or not os.path.isdir(directory):
+        return None
+    for exe_name in [GameExecutable.WIZARD101.value + ".exe", "Wizard101.exe"]:
+        candidate = os.path.join(directory, exe_name)
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
 def get_game_path() -> str:
-    """Find Wizard101 installation path"""
+    """Find Wizard101 installation path (respecting custom path, else preferring newest client)."""
     # First check if user has set a custom path
     custom_path = _cfg.get('wiz_path', '')
-    if custom_path and os.path.exists(custom_path):
-        # Check for both possible exe names
-        for exe_name in [GameExecutable.WIZARD101.value + ".exe", "Wizard101.exe"]:
-            exe_path = os.path.join(custom_path, exe_name)
-            if os.path.exists(exe_path):
-                return custom_path
-    
+    if _find_client_exe(custom_path):
+        return custom_path
+
     # Auto-detect common installation paths
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
@@ -327,14 +337,102 @@ def get_game_path() -> str:
         os.path.join(r"C:\ProgramData", "KingsIsle Entertainment", "Wizard101", "Bin"),
         os.path.join(pf86, "Steam", "steamapps", "common", "Wizard101", "Bin"),
     ]
-    
-    # Check for both WizardGraphicalClient.exe and Wizard101.exe
-    exe_names = [GameExecutable.WIZARD101.value + ".exe", "Wizard101.exe"]
+
+    # Collect all valid installations and pick the one with the newest WizardGraphicalClient.exe
+    # so a stale/unpatched leftover install is never chosen over an up-to-date one.
+    found: List[Tuple[float, str]] = []
     for d in candidates:
-        for exe in exe_names:
-            if os.path.isfile(os.path.join(d, exe)):
-                return d
+        exe = _find_client_exe(d)
+        if exe:
+            try:
+                mtime = os.path.getmtime(exe)
+            except OSError:
+                mtime = 0.0
+            found.append((mtime, d))
+
+    if found:
+        found.sort(key=lambda item: item[0], reverse=True)
+        return found[0][1]
+
     raise FileNotFoundError("Wizard101 not found.")
+
+def resolve_game_path(is_steam: bool = False, server_choice: Optional[str] = None) -> str:
+    """Resolve the best Wizard101 Bin directory for the selected server and account mode."""
+    server_choice = server_choice or _cfg.get('server', 'US')
+    custom_path = _cfg.get('wiz_path', '')
+
+    # 1. Test Realm uses its own separate installation folder (Wizard101 Test/Bin)
+    if server_choice == 'Test Realm':
+        if custom_path and 'test' in custom_path.lower() and _find_client_exe(custom_path):
+            return custom_path
+        if _find_client_exe(TEST_REALM_PATH):
+            return TEST_REALM_PATH
+
+    # 2. Steam accounts: prefer user's Steam path if configured, else default STEAM_PATH
+    if is_steam:
+        if custom_path and 'steam' in custom_path.lower() and _find_client_exe(custom_path):
+            return custom_path
+        if _find_client_exe(STEAM_PATH):
+            return STEAM_PATH
+
+    # 3. Respect user-configured path first (so selecting Steam/Custom in UI is never silently
+    #    overridden by an outdated Standalone installation in ProgramData)
+    if _find_client_exe(custom_path):
+        return custom_path
+
+    # 4. Fallback to auto-detection (picks the newest WizardGraphicalClient.exe)
+    return get_game_path()
+
+def find_official_patcher(bin_path: Optional[str] = None) -> Optional[str]:
+    """Locate the official Wizard101 patcher/launcher executable (Wizard101.exe)."""
+    if not bin_path:
+        try:
+            bin_path = resolve_game_path()
+        except FileNotFoundError:
+            return None
+
+    norm = os.path.normpath(bin_path)
+    parent_dir = os.path.dirname(norm) if os.path.basename(norm).lower() == "bin" else norm
+
+    candidates = [
+        os.path.join(parent_dir, "Wizard101.exe"),
+        os.path.join(parent_dir, "PatchClient", "BankA", "WizardLauncher.exe"),
+        os.path.join(parent_dir, "PatchClient", "BankB", "WizardLauncher.exe"),
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return None
+
+def launch_official_patcher(bin_path: Optional[str] = None, is_steam: bool = False) -> Tuple[bool, str]:
+    """Launch the official Wizard101 patcher (or Steam updater) to fix 'Outdated Client'."""
+    try:
+        resolved = bin_path or resolve_game_path(is_steam=is_steam)
+    except FileNotFoundError:
+        resolved = _cfg.get('wiz_path', '')
+
+    use_steam_uri = is_steam or ('steam' in (resolved or '').lower())
+
+    if use_steam_uri:
+        try:
+            log_event("Launching Wizard101 via Steam (steam://rungameid/799960) to update/patch client.")
+            os.startfile(f"steam://rungameid/{WIZARD101_STEAM_APP_ID}")
+            return True, "Launched Steam updater for Wizard101 (let it finish patching, then relaunch via Quick101)."
+        except Exception as e:
+            log_event(f"steam:// launch failed, falling back to Wizard101.exe: {e}", "WARNING")
+
+    patcher_exe = find_official_patcher(resolved)
+    if not patcher_exe:
+        return False, f"Official Wizard101 patcher (Wizard101.exe) not found near: {resolved}"
+
+    try:
+        patcher_dir = os.path.dirname(patcher_exe)
+        log_event(f"Launching official Wizard101 patcher: {patcher_exe}")
+        subprocess.Popen([patcher_exe], cwd=patcher_dir)
+        return True, f"Started official patcher: {patcher_exe}"
+    except Exception as e:
+        log_event(f"Failed to launch official patcher: {e}", "ERROR")
+        return False, f"Failed to start patcher: {e}"
 
 ACTIVE_INSTANCES: Dict[str, subprocess.Popen] = {}
 
@@ -428,60 +526,127 @@ def kill_all_wizard_instances():
     except Exception as e:
         log_event(f"Error killing all instances: {e}", "ERROR")
 
-def launch_with_credentials(user: str, pwd: str, nick: str, timeout: int = 10, is_steam: bool = False):
-    """Launch Wizard101 with credentials (supporting Standalone and Steam modes)"""
-    STANDALONE_PATH = r"C:/ProgramData/KingsIsle Entertainment/Wizard101/Bin/"
-    STEAM_PATH = r"C:/Program Files (x86)/Steam/steamapps/common/Wizard101/Bin/"
-    
+OUTDATED_LOGIN_ERROR_CODES = {"101", "102", "153", "200"}
+OUTDATED_LOG_KEYWORDS = (
+    "outdated client",
+    "client is out of date",
+    "out of date",
+    "version mismatch",
+    "please run the patcher",
+    "update your client",
+)
+
+def _monitor_outdated_client(
+    log_path: str,
+    start_offset: int,
+    nick: str,
+    game_path: str,
+    is_steam: bool,
+    server_choice: str,
+    on_outdated=None,
+    watch_seconds: float = 25.0,
+):
+    """Watch newly appended WizardClient.log lines after launch to detect 'Outdated Client'."""
+    if not on_outdated or not log_path:
+        return
+    deadline = time.time() + watch_seconds
+    offset = start_offset
+    while time.time() < deadline:
+        time.sleep(0.5)
+        try:
+            if not os.path.isfile(log_path):
+                continue
+            size = os.path.getsize(log_path)
+            if size < offset:
+                # Log file was truncated/recreated by WizardGraphicalClient.exe on startup
+                offset = 0
+            if size == offset:
+                continue
+            with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                f.seek(offset)
+                chunk = f.read()
+                offset = f.tell()
+
+            if not chunk:
+                continue
+
+            lower_chunk = chunk.lower()
+            if "login response: error=0" in lower_chunk:
+                return
+
+            detected_reason = None
+            for line in chunk.splitlines():
+                low = line.lower()
+                if "login response: error=" in low:
+                    err_part = low.split("login response: error=", 1)[1].strip().split()[0].strip(",;")
+                    if err_part in OUTDATED_LOGIN_ERROR_CODES:
+                        detected_reason = line.strip()
+                        break
+                if any(kw in low for kw in OUTDATED_LOG_KEYWORDS):
+                    detected_reason = line.strip()
+                    break
+
+            if detected_reason:
+                log_event(
+                    f"Outdated Wizard101 client detected for '{nick}' ({server_choice}): {detected_reason}",
+                    "WARNING",
+                )
+                try:
+                    on_outdated(nick, game_path, is_steam, server_choice, detected_reason)
+                except Exception as cb_err:
+                    log_event(f"on_outdated callback error: {cb_err}", "ERROR")
+                return
+        except Exception:
+            continue
+
+def launch_with_credentials(
+    user: str,
+    pwd: str,
+    nick: str,
+    timeout: int = 10,
+    is_steam: bool = False,
+    on_outdated=None,
+):
+    """Launch Wizard101 with credentials (supporting Standalone, Steam, and Test Realm modes)"""
     # Auto-detect steam mode from nickname if not explicitly flagged
     if not is_steam and any(tag in nick.lower() for tag in ['(steam)', '[steam]']):
         is_steam = True
 
-    path = None
-    # 1. Route based on account type
-    if is_steam:
-        if os.path.exists(STEAM_PATH):
-            path = STEAM_PATH
-    else:
-        if os.path.exists(STANDALONE_PATH):
-            path = STANDALONE_PATH
-        
-    # 2. Fall back to user-configured or auto-detected path if preferred is not found
-    if not path:
-        try:
-            path = get_game_path()
-        except FileNotFoundError as e:
-            print(f"Error: {e}")
-            return False
-    
+    server_choice = _cfg.get('server', 'US')
+
     try:
-        # Try both exe names to find the correct one
-        exe_path = None
-        for exe_name in [GameExecutable.WIZARD101.value + ".exe", "Wizard101.exe"]:
-            test_path = os.path.join(path, exe_name)
-            if os.path.exists(test_path):
-                exe_path = test_path
-                break
-        
+        path = resolve_game_path(is_steam=is_steam, server_choice=server_choice)
+    except FileNotFoundError as e:
+        log_event(f"Error: {e}", "ERROR")
+        return False
+
+    try:
+        exe_path = _find_client_exe(path)
         if not exe_path:
-            print(f"Error: No Wizard101 executable found in {path}")
+            log_event(f"Error: No Wizard101 executable found in {path}", "ERROR")
             return False
-        
+
+        # Record WizardClient.log offset before launching so we can detect 'Outdated Client'
+        wiz_log_path = os.path.join(path, "WizardClient.log")
+        try:
+            log_start_offset = os.path.getsize(wiz_log_path) if os.path.isfile(wiz_log_path) else 0
+        except OSError:
+            log_start_offset = 0
+
         # Build command arguments (CRITICAL: ONLY add -ST if account is actually Steam mode!)
         cmd_args = [exe_path]
         if is_steam:
             ensure_steam_appid(path)
             cmd_args.append("-ST")
-            
+
         # Select login server based on configuration (US / Europe / Test Realm)
-        server_choice = _cfg.get('server', 'US')
         if server_choice == 'Test Realm':
             server_host = "login.test.us.wizard101.com"
         elif server_choice == 'Europe':
             server_host = "login.eu.wizard101.com"
         else:
             server_host = "login.us.wizard101.com"
-            
+
         cmd_args.extend(["-L", server_host, "12000"])
         log_event(f"Launching account '{nick}' | Server: {server_choice} ({server_host}) | Steam: {is_steam} | Exe: {exe_path}")
         
@@ -534,6 +699,12 @@ def launch_with_credentials(user: str, pwd: str, nick: str, timeout: int = 10, i
         user32.SendMessageW(hwnd, WM_CHAR, 13, 0)  # Enter
         
         log_event(f"Successfully sent credentials for '{nick}' (HWND: {hwnd})")
+        if on_outdated:
+            threading.Thread(
+                target=_monitor_outdated_client,
+                args=(wiz_log_path, log_start_offset, nick, path, is_steam, server_choice, on_outdated),
+                daemon=True,
+            ).start()
         return True
         
     except Exception as e:
@@ -1853,7 +2024,7 @@ class CustomTitleBar(QWidget):
             self.parent_window.toggle_maximize()
 
 # --- AUTO UPDATER VIA GITHUB ---
-APP_VERSION = "2.6"
+APP_VERSION = "2.7"
 DEFAULT_GITHUB_REPO = "VaniMoe/Quick101"
 
 def apply_update(new_exe_path: str) -> bool:
@@ -2221,6 +2392,99 @@ class AccountAlreadyOpenDialog(QDialog):
         yes_btn.setFixedHeight(36)
         yes_btn.clicked.connect(self.accept)
         btn_layout.addWidget(yes_btn)
+
+        layout.addLayout(btn_layout)
+
+class OutdatedClientDialog(QDialog):
+    """Popup shown when Wizard101 rejects login due to an Outdated Client."""
+    def __init__(self, parent=None, nickname="", game_path="", is_steam=False, server_choice="US", detail=""):
+        super().__init__(parent)
+        self.nickname = nickname
+        self.game_path = game_path
+        self.is_steam = is_steam
+        self.server_choice = server_choice
+        self.setWindowTitle("Outdated Wizard101 Client")
+        self.setFixedWidth(480)
+        self.setModal(True)
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #0E0E0E;
+                color: #FAFAFA;
+                border: 1px solid #282828;
+                border-radius: 8px;
+            }
+            QLabel {
+                color: #E0E0E0;
+            }
+        """)
+        self.setup_ui(detail)
+
+    def setup_ui(self, detail: str):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 22, 22, 22)
+        layout.setSpacing(14)
+
+        header_layout = QHBoxLayout()
+        header_layout.setSpacing(10)
+
+        warn_icon = QLabel("⚠️")
+        warn_icon.setStyleSheet("font-size: 20px; background: transparent; border: none;")
+        header_layout.addWidget(warn_icon)
+
+        title_lbl = QLabel("OUTDATED WIZARD101 CLIENT DETECTED")
+        title_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #F59E0B; letter-spacing: 1px; background: transparent; border: none;")
+        header_layout.addWidget(title_lbl, 1)
+        layout.addLayout(header_layout)
+
+        msg_card = QFrame()
+        msg_card.setStyleSheet("""
+            QFrame {
+                background-color: #141414;
+                border: 1px solid #262626;
+                border-radius: 6px;
+                padding: 12px;
+            }
+        """)
+        msg_layout = QVBoxLayout(msg_card)
+        msg_layout.setContentsMargins(12, 12, 12, 12)
+        msg_layout.setSpacing(8)
+
+        body_html = (
+            f"Wizard101 rejected the login for <b><font color='#F59E0B'>{self.nickname}</font></b> "
+            f"(Server: <b>{self.server_choice}</b>) because the game client is out of date.<br><br>"
+            "Quick101 launches <code>WizardGraphicalClient.exe</code> directly and skips the official patcher. "
+            "Run the official patcher once to download the latest game update, then launch again via Quick101."
+        )
+        msg_lbl = QLabel(body_html)
+        msg_lbl.setWordWrap(True)
+        msg_lbl.setStyleSheet("font-size: 12px; color: #EDEDED; background: transparent; border: none;")
+        msg_layout.addWidget(msg_lbl)
+
+        path_lbl = QLabel(f"Client Path: {self.game_path}")
+        path_lbl.setWordWrap(True)
+        path_lbl.setStyleSheet("font-size: 10px; color: #969696; background: transparent; border: none;")
+        msg_layout.addWidget(path_lbl)
+
+        if detail:
+            detail_lbl = QLabel(f"Log: {detail}")
+            detail_lbl.setWordWrap(True)
+            detail_lbl.setStyleSheet("font-size: 10px; color: #707070; background: transparent; border: none;")
+            msg_layout.addWidget(detail_lbl)
+
+        layout.addWidget(msg_card)
+
+        btn_layout = QHBoxLayout()
+        btn_layout.setSpacing(10)
+
+        dismiss_btn = ModernButton("Dismiss", "secondary")
+        dismiss_btn.setFixedHeight(36)
+        dismiss_btn.clicked.connect(self.reject)
+        btn_layout.addWidget(dismiss_btn)
+
+        patch_btn = ModernButton("Kill Client & Run Patcher", "primary", icon_name="setup")
+        patch_btn.setFixedHeight(36)
+        patch_btn.clicked.connect(self.accept)
+        btn_layout.addWidget(patch_btn)
 
         layout.addLayout(btn_layout)
 
@@ -4276,12 +4540,14 @@ class DamageCalculatorDialog(QDialog):
 
 # --- MAIN MODERN LAUNCHER ---
 class Quick101Launcher(QMainWindow):
-   
+    outdated_client_detected = pyqtSignal(str, str, bool, str, str)
     
     def __init__(self):
         super().__init__()
         self.bg_manager = BackgroundManager(self)
         self.current_theme = ModernThemes.get_theme(_cfg.get('theme_index', 0))
+        self._outdated_dialog_open = False
+        self.outdated_client_detected.connect(self.show_outdated_client_dialog)
         
         # Launch throttling to prevent spam clicking "Run Selected"
         self.last_launch_time = 0
@@ -4707,7 +4973,12 @@ class Quick101Launcher(QMainWindow):
         
         def run_launch():
             launch_with_credentials(
-                account_data['username'], account_data['password'], nickname, timeout, is_steam=is_steam
+                account_data['username'],
+                account_data['password'],
+                nickname,
+                timeout,
+                is_steam=is_steam,
+                on_outdated=lambda n, gp, st, srv, det: self.outdated_client_detected.emit(n, gp, st, srv, det),
             )
             QTimer.singleShot(1500, self.reset_compact_start_btn)
             
@@ -4969,6 +5240,14 @@ class Quick101Launcher(QMainWindow):
         path_btn_layout.addWidget(custom_btn, 1)
         
         path_layout.addLayout(path_btn_layout)
+
+        # Official Patcher / Update button to fix 'Outdated Client' after game updates
+        self.patch_game_btn = ModernButton("Update / Patch Wizard101", "secondary", icon_name="setup")
+        self.patch_game_btn.setToolTip(
+            "Launch the official Wizard101 patcher (or Steam updater) to download game updates and fix 'Outdated Client' errors"
+        )
+        self.patch_game_btn.clicked.connect(self.run_game_patcher)
+        path_layout.addWidget(self.patch_game_btn)
         
         layout.addWidget(path_group)
         
@@ -5795,7 +6074,14 @@ class Quick101Launcher(QMainWindow):
                 
                 # Create individual thread for each account
                 def launch_account(username, password, nick, steam_mode):
-                    success = launch_with_credentials(username, password, nick, timeout, is_steam=steam_mode)
+                    success = launch_with_credentials(
+                        username,
+                        password,
+                        nick,
+                        timeout,
+                        is_steam=steam_mode,
+                        on_outdated=lambda n, gp, st, srv, det: self.outdated_client_detected.emit(n, gp, st, srv, det),
+                    )
                     if success:
                         self.update_status(f"Launched: {nick}" + (" [Steam]" if steam_mode else ""))
                     else:
@@ -5840,6 +6126,29 @@ class Quick101Launcher(QMainWindow):
         """Kill all running Wizard101 instances"""
         kill_all_wizard_instances()
         self.update_status("All Wizard101 instances terminated")
+
+    def run_game_patcher(self):
+        """Launch the official Wizard101 patcher / Steam updater to update the game client"""
+        ok, msg = launch_official_patcher()
+        self.update_status(msg)
+        if not ok:
+            QMessageBox.warning(self, "Patcher Not Found", msg)
+
+    def show_outdated_client_dialog(self, nickname: str, game_path: str, is_steam: bool, server_choice: str, detail: str):
+        """Show a one-click fix dialog when Wizard101 reports an Outdated Client."""
+        if getattr(self, '_outdated_dialog_open', False):
+            return
+        self._outdated_dialog_open = True
+        try:
+            dlg = OutdatedClientDialog(self, nickname, game_path, is_steam, server_choice, detail)
+            if dlg.exec() == (QDialog.DialogCode.Accepted if PyQt_Version == 6 else QDialog.Accepted):
+                kill_all_wizard_instances()
+                ok, msg = launch_official_patcher(bin_path=game_path, is_steam=is_steam)
+                self.update_status(msg)
+                if not ok:
+                    QMessageBox.warning(self, "Patcher Not Found", msg)
+        finally:
+            self._outdated_dialog_open = False
     
     STANDALONE_PATH = r"C:/ProgramData/KingsIsle Entertainment/Wizard101/Bin/"
     STEAM_PATH = r"C:/Program Files (x86)/Steam/steamapps/common/Wizard101/Bin/"
